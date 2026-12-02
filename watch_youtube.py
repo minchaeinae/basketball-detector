@@ -1,7 +1,8 @@
 """
 watch_youtube.py: 유튜브 화면에서 농구공 찾기
 
-    python watch_youtube.py               # 학습한 뇌(brains/basketball.pt)로 찾기
+    python watch_youtube.py               # 학습한 뇌로 찾기 (basketball_v2.pt가 있으면 그걸, 없으면 basketball.pt)
+    python watch_youtube.py --model brains/basketball.pt   # 뇌를 직접 골라서 비교
     python watch_youtube.py --model coco  # 비교용: 전이 학습 전 YOLO ('스포츠 공'으로 찾기)
     python watch_youtube.py --preview     # 영상 위에 그리지 않고, 따로 미리보기 창에 보여 주기
 
@@ -159,7 +160,7 @@ class Overlay:
 
 # ---------------------------------------------------------------------- 조절 창 + 탐지 반복
 class App:
-    def __init__(self, root, model, classes, model_label, region, imgsz=1280, preview=False):
+    def __init__(self, root, model, classes, model_label, region, imgsz=960, preview=False):
         self.root, self.model, self.classes = root, model, classes
         self.region = region
         self.preview = preview
@@ -338,11 +339,14 @@ def main():
     ap.add_argument("--model", default=None,
                     help="뇌 파일(.pt) 경로, 또는 coco (전이 학습 전 YOLO). 기본: brains/basketball.pt")
     ap.add_argument("--region", default=None, help="영역을 바로 지정: 왼쪽,위,너비,높이 (픽셀)")
-    ap.add_argument("--imgsz", type=int, default=1280, help="찾는 해상도 (640, 960, 1280, 1600)")
+    ap.add_argument("--imgsz", type=int, default=960,
+                    help="찾는 해상도 (640, 960, 1280, 1600). v2 뇌는 960으로 학습해서 960이 가장 빠르고 정확해요")
     ap.add_argument("--preview", action="store_true", help="영상 위에 그리지 않고 미리보기 창에 보여 주기")
     args = ap.parse_args()
 
-    brain = HERE / "brains" / "basketball.pt"
+    # 가장 최근에 학습한 뇌를 먼저 써요 (v2: 중계 화면까지 합쳐서 960으로 재학습한 것)
+    brain = next((HERE / "brains" / n for n in ("basketball_v2.pt", "basketball.pt")
+                  if (HERE / "brains" / n).exists()), HERE / "brains" / "basketball.pt")
     if args.model == "coco" or (args.model is None and not brain.exists()):
         if args.model is None:
             print("brains/basketball.pt가 없어서, 전이 학습 전 YOLO로 '스포츠 공'을 찾을게요.")
