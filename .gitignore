@@ -1,0 +1,9 @@
+# 파이썬이 자동으로 만드는 임시 파일
+__pycache__/
+*.pyc
+
+# 학습 기록, 데이터셋, 내려받은 모델 (용량이 커서 GitHub에 안 올려요)
+runs/
+datasets/
+*.zip
+yolo*.pt
