@@ -11,6 +11,10 @@ watch_youtube.py: 유튜브 화면에서 농구공 찾기
    - 박스 그림은 마우스 클릭을 통과시켜서, 유튜브 재생/멈춤을 그대로 누를 수 있어요.
    - 이 프로그램의 창들은 화면 캡처에 안 찍히게 해 뒀어요. 그래서 영상 위에 겹쳐도 괜찮아요.
 3. 작은 조절 창에서 해상도, 확신도 기준을 바꾸거나 영역을 다시 고를 수 있어요.
+4. '경기 공 따라가기'를 켜 두면 (기본) 앞뒤 장면을 같이 봐요 (game_ball.py).
+   - 카메라 움직임을 빼고 1.5초 넘게 안 움직인 공은 '멈춘 공(예비공?)'으로 회색 표시
+   - 움직이는 공 하나를 '경기 공'으로 정해서 계속 따라가기
+   - 슛할 때 흐려지거나 가려져서 놓치면, 직전 움직임으로 0.8초까지 '추정' 위치를 점선으로 표시
 
 영상을 내려받지 않고 화면을 찍어서 보는 거라, 브라우저에서 재생되는 어떤 영상이든 돼요.
 """
@@ -27,6 +31,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 from ultralytics import YOLO
 
+from game_ball import CameraMotion, GameBallTracker
+
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)   # 화면 좌표를 실제 픽셀 단위로 (확대 배율 무시)
 except Exception:
@@ -39,6 +45,23 @@ BUTTON_BG, ORANGE, ORANGE_HEX = "#262b3d", (255, 150, 60), "#ff963c"
 CLEAR = "#010203"                  # 오버레이에서 투명하게 뚫릴 색
 VIEW_W, VIEW_H = 720, 480          # 미리보기 창 최대 크기
 COCO_SPORTS_BALL = 32              # COCO 80종류 중 '스포츠 공'의 번호
+TRACK_CONF = 0.15                  # 경기 공 따라가기: 흐린 공도 이어 붙이려고 낮은 확신도까지 후보로 받아요
+
+# 그림 종류별 모양: 경기 공(진한 주황), 추정 위치(점선), 움직이는 다른 공(연한 주황), 멈춘 공(회색)
+STYLES = {
+    "game": {"color": ORANGE_HEX, "width": 4},
+    "pred": {"color": ORANGE_HEX, "width": 3},
+    "other": {"color": "#ffd08a", "width": 2},
+    "still": {"color": "#9aa3b8", "width": 2},
+}
+
+
+def label_text(item):
+    conf = item.get("conf")
+    return {"game": f"경기 공 {conf * 100:.0f}%" if conf is not None else "경기 공",
+            "pred": "경기 공 (추정)",
+            "other": f"공? {conf * 100:.0f}%" if conf is not None else "공?",
+            "still": "멈춘 공 (예비공?)"}[item["kind"]]
 
 
 # ---------------------------------------------------------------------- 윈도우 창 설정
@@ -135,7 +158,8 @@ class Overlay:
         # 고른 영역 테두리 (얇은 점선)
         self.canvas.create_rectangle(1, 1, w - 2, h - 2, outline="#3d5afe", width=2, dash=(6, 6), tags="frame")
 
-    def draw(self, boxes, confs, trail):
+    def draw(self, items, trail):
+        """items: [{'kind': game/pred/other/still, 'box': (x0,y0,x1,y1), 'conf': 확신도}] (영역 안 좌표)"""
         c = self.canvas
         c.delete("ball")
         if len(trail) > 1:
@@ -143,12 +167,19 @@ class Overlay:
                 t = i / len(trail)
                 c.create_line(*trail[i - 1], *trail[i], fill=ORANGE_HEX, width=max(1, int(1 + 5 * t)),
                               capstyle="round", tags="ball")
-        for (x0, y0, x1, y1), conf in zip(boxes, confs):
-            c.create_rectangle(x0 - 3, y0 - 3, x1 + 3, y1 + 3, outline=ORANGE_HEX, width=4, tags="ball")
+        for it in items:
+            x0, y0, x1, y1 = it["box"]
+            style = STYLES[it["kind"]]
+            if it["kind"] == "pred":
+                c.create_oval(x0 - 4, y0 - 4, x1 + 4, y1 + 4, outline=style["color"], width=3, dash=(5, 4),
+                              tags="ball")
+            else:
+                c.create_rectangle(x0 - 3, y0 - 3, x1 + 3, y1 + 3, outline=style["color"], width=style["width"],
+                                   tags="ball")
             ty = y0 - 26 if y0 > 30 else y1 + 6
-            label = c.create_text(x0, ty, text=f" 공 {conf * 100:.0f}% ", anchor="nw", fill="#141414",
-                                  font=(KFONT, 11, "bold"), tags="ball")
-            c.create_rectangle(*c.bbox(label), fill=ORANGE_HEX, outline=ORANGE_HEX, tags="ball")
+            label = c.create_text(x0, ty, text=f" {label_text(it)} ", anchor="nw", fill="#141414",
+                                  font=(KFONT, 11 if it["kind"] == "game" else 9, "bold"), tags="ball")
+            c.create_rectangle(*c.bbox(label), fill=style["color"], outline=style["color"], tags="ball")
             c.tag_raise(label)
 
     def show(self, visible):
@@ -167,8 +198,11 @@ class App:
         self.imgsz = tk.IntVar(value=imgsz)
         self.sct = mss.mss()
         self.paused = False
-        self.trail = collections.deque(maxlen=45)      # 최근 공 위치 (영역 안 좌표)
+        self.trail = collections.deque(maxlen=45)      # 최근 공 위치 (영역 안 좌표, 경기 공 모드를 끈 경우)
         self.last_seen = 0.0
+        self.camera = CameraMotion()                   # 카메라가 얼마나 돌았는지
+        self.tracker = GameBallTracker()               # 경기 공 고르기 + 놓쳤을 때 추정
+        self.game_state = "없음"
         self.fps = 0.0
         self.font = load_font(16)
 
@@ -203,10 +237,17 @@ class App:
         self.conf = tk.DoubleVar(value=0.3)
         tk.Scale(p, from_=0.05, to=0.9, resolution=0.05, orient="horizontal", variable=self.conf, length=220,
                  bg=PANEL_BG, fg=TEXT, troughcolor=BUTTON_BG, highlightthickness=0).pack(anchor="w")
+        self.use_game = tk.BooleanVar(value=True)
+        self.use_pred = tk.BooleanVar(value=True)
+        self.show_others = tk.BooleanVar(value=True)
         self.show_trail = tk.BooleanVar(value=True)
-        tk.Checkbutton(p, text="지나간 길 그리기", variable=self.show_trail, font=(KFONT, 9), fg=TEXT,
-                       bg=PANEL_BG, selectcolor=BUTTON_BG, activebackground=PANEL_BG,
-                       activeforeground=TEXT).pack(anchor="w", pady=(6, 0))
+        for var, text in ((self.use_game, "경기 공 따라가기 (멈춘 예비공 구분)"),
+                          (self.use_pred, "안 보일 때 위치 추정"),
+                          (self.show_others, "다른 공도 표시 (회색 = 멈춘 공)"),
+                          (self.show_trail, "지나간 길 그리기")):
+            tk.Checkbutton(p, text=text, variable=var, font=(KFONT, 9), fg=TEXT, bg=PANEL_BG,
+                           selectcolor=BUTTON_BG, activebackground=PANEL_BG, activeforeground=TEXT,
+                           command=self.tracker.reset if var is self.use_game else None).pack(anchor="w", pady=(4, 0))
 
         self.pause_button = None
         for text, cmd in (("영역 다시 고르기 (R)", self.reselect), ("멈춤 / 계속 (Space)", self.toggle_pause),
@@ -261,6 +302,8 @@ class App:
         if box:
             self.region = box
             self.trail.clear()
+            self.camera.reset()
+            self.tracker.reset()
             if self.overlay:
                 self.overlay.move(box)
         if self.overlay:
@@ -271,7 +314,7 @@ class App:
     def toggle_pause(self):
         self.paused = not self.paused
         if self.paused and self.overlay:
-            self.overlay.draw([], [], [])
+            self.overlay.draw([], [])
 
     def quit(self):
         if self.overlay:
@@ -286,34 +329,51 @@ class App:
             shot = self.sct.grab({"left": left, "top": top, "width": w, "height": h})
             frame = np.ascontiguousarray(np.asarray(shot)[:, :, :3])       # BGRA → BGR (YOLO가 받는 순서)
             # 영역 사진을 imgsz 크기로 맞춰서 넣어요. 640이면 큰 화면이 3분의 1로 줄어서 작은 공이 몇 픽셀이 돼요.
-            result = self.model.predict(frame, imgsz=self.imgsz.get(), conf=self.conf.get(),
+            game_mode = self.use_game.get()
+            result = self.model.predict(frame, imgsz=self.imgsz.get(),
+                                        conf=min(TRACK_CONF, self.conf.get()) if game_mode else self.conf.get(),
                                         classes=self.classes, verbose=False)[0]
             infer_ms = (time.perf_counter() - start) * 1000
             boxes = result.boxes.xyxy.cpu().numpy()
             confs = result.boxes.conf.cpu().numpy()
-
             now = time.time()
-            if len(boxes):
-                x0, y0, x1, y1 = boxes[confs.argmax()]                     # 가장 확실한 공 하나로 궤적
-                self.trail.append(((x0 + x1) / 2, (y0 + y1) / 2))
-                self.last_seen = now
-            elif now - self.last_seen > 0.7:                                # 한동안 안 보이면 궤적 지우기
-                self.trail.clear()
 
-            trail = list(self.trail) if self.show_trail.get() else []
-            if self.overlay:
-                self.overlay.draw(boxes, confs, trail)
+            if game_mode:
+                # 맥락 보기: 카메라 움직임을 빼고, 후보들을 이어 붙여서 경기 공 하나를 골라요
+                cam = self.camera.update(frame)
+                items, trail = self.tracker.update(now, boxes, confs, cam, w, show_conf=self.conf.get())
+                if not self.use_pred.get():
+                    items = [it for it in items if it["kind"] != "pred"]
+                if not self.show_others.get():
+                    items = [it for it in items if it["kind"] in ("game", "pred")]
+                kinds = [it["kind"] for it in items]
+                self.game_state = "보임" if "game" in kinds else "추정" if "pred" in kinds else "없음"
+                found = f"경기 공 {self.game_state}, 멈춘 공 {self.tracker.status()}개"
             else:
-                self.show_preview(frame, boxes, confs, trail)
+                # 예전 방식: 장면마다 따로, 확신도 기준을 넘는 공을 전부 표시
+                items = [{"kind": "other", "box": b, "conf": c} for b, c in zip(boxes, confs)]
+                if len(boxes):
+                    x0, y0, x1, y1 = boxes[confs.argmax()]                 # 가장 확실한 공 하나로 궤적
+                    self.trail.append(((x0 + x1) / 2, (y0 + y1) / 2))
+                    self.last_seen = now
+                elif now - self.last_seen > 0.7:                            # 한동안 안 보이면 궤적 지우기
+                    self.trail.clear()
+                trail = list(self.trail)
+                found = f"공 {len(boxes)}개" if len(boxes) else "없음"
+
+            trail = trail if self.show_trail.get() else []
+            if self.overlay:
+                self.overlay.draw(items, trail)
+            else:
+                self.show_preview(frame, items, trail)
             spent = time.perf_counter() - start
-            self.fps = 0.9 * self.fps + 0.1 * (1 / max(spent, 1e-3)) if self.fps else 1 / max(spent, 1e-3)
-            found = f"공 {len(boxes)}개" if len(boxes) else "없음"
+            self.fps = 0.7 * self.fps + 0.3 * (1 / max(spent, 1e-3)) if self.fps else 1 / max(spent, 1e-3)
             self.stats.config(text=f"초당 화면  {self.fps:5.1f}장\n찾는 시간  {infer_ms:5.0f}ms\n"
                                    f"이번 화면  {found}\n영역      {w}×{h}\n"
                                    f"줄이는 비율 {min(1.0, self.imgsz.get() / max(w, h)) * 100:3.0f}%")
         self.root.after(15, self.tick)        # 잠깐 쉬어서 버튼 클릭 같은 다른 일도 처리되게
 
-    def show_preview(self, frame, boxes, confs, trail):
+    def show_preview(self, frame, items, trail):
         img = Image.fromarray(frame[:, :, ::-1])                            # BGR → RGB
         scale = min(VIEW_W / img.width, VIEW_H / img.height, 1.0)
         if scale < 1.0:
@@ -323,12 +383,17 @@ class App:
         for i in range(1, len(pts)):
             t = i / len(pts)
             d.line([pts[i - 1], pts[i]], fill=(255, int(150 + 80 * t), 60), width=max(1, int(1 + 4 * t)))
-        for (x0, y0, x1, y1), c in zip(boxes * scale, confs):
-            d.rectangle([x0, y0, x1, y1], outline=ORANGE, width=3)
-            label = f"공 {c * 100:.0f}%"
+        for it in items:
+            x0, y0, x1, y1 = np.asarray(it["box"]) * scale
+            color = STYLES[it["kind"]]["color"]
+            if it["kind"] == "pred":
+                d.ellipse([x0, y0, x1, y1], outline=color, width=2)
+            else:
+                d.rectangle([x0, y0, x1, y1], outline=color, width=STYLES[it["kind"]]["width"])
+            label = label_text(it)
             tw = d.textlength(label, font=self.font)
             ty = y0 - 22 if y0 > 24 else y1 + 2
-            d.rectangle([x0, ty, x0 + tw + 8, ty + 20], fill=ORANGE)
+            d.rectangle([x0, ty, x0 + tw + 8, ty + 20], fill=color)
             d.text((x0 + 4, ty + 1), label, fill=(20, 20, 20), font=self.font)
         self.photo = ImageTk.PhotoImage(img)
         self.view.config(image=self.photo)
