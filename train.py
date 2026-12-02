@@ -54,6 +54,8 @@ def main():
     ap.add_argument("--epochs", type=int, default=60, help="학습 사진 전체를 몇 바퀴 볼지")
     ap.add_argument("--imgsz", type=int, default=640, help="학습할 때 사진 크기 (작은 공은 클수록 잘 보여요)")
     ap.add_argument("--batch", type=int, default=-1, help="한 번에 볼 사진 수 (-1 = GPU 메모리에 맞춰 자동)")
+    ap.add_argument("--patience", type=int, default=15, help="검증 점수가 몇 바퀴 동안 안 오르면 일찍 멈출지")
+    ap.add_argument("--name", default="basketball", help="결과 이름: brains/<name>.pt 로 저장")
     args = ap.parse_args()
 
     data = fix_data_yaml(args.data)
@@ -63,11 +65,12 @@ def main():
     # patience=15: 15바퀴 동안 검증 점수가 안 오르면 일찍 멈춰요 (과적합 방지)
     # single_cls=True: 데이터셋에 'ball'과 'basketball' 두 이름이 섞여 있어서, 전부 '공' 하나로 합쳐요
     model.train(data=data, epochs=args.epochs, imgsz=args.imgsz, batch=args.batch, single_cls=True,
-                patience=15, project=str(HERE / "runs"), name="basketball", exist_ok=True)
+                patience=args.patience, project=str(HERE / "runs"), name=args.name, exist_ok=True)
 
     best = pathlib.Path(model.trainer.save_dir) / "weights" / "best.pt"
     (HERE / "brains").mkdir(exist_ok=True)
-    shutil.copy(best, HERE / "brains" / "basketball.pt")
+    brain = HERE / "brains" / f"{args.name}.pt"
+    shutil.copy(best, brain)
 
     # 학습에도, 검증에도 안 쓴 시험 사진으로 마지막 채점
     m = YOLO(best).val(data=data, split="test", imgsz=args.imgsz, single_cls=True)
@@ -76,7 +79,7 @@ def main():
     print(f"재현율 (진짜 공 중 찾아낸 것)            {m.box.mr * 100:.1f}%")
     print(f"mAP50  (박스가 절반 이상 겹치면 정답)     {m.box.map50 * 100:.1f}%")
     print(f"mAP50-95 (박스 위치까지 엄격하게)        {m.box.map * 100:.1f}%")
-    print(f"\n다 배운 뇌: {HERE / 'brains' / 'basketball.pt'}")
+    print(f"\n다 배운 뇌: {brain}")
 
 
 if __name__ == "__main__":
