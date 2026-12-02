@@ -7,3 +7,6 @@ runs/
 datasets/
 *.zip
 yolo*.pt
+
+# 슈팅 분석기에서 저장한 영상
+shots/
